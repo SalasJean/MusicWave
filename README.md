@@ -13,7 +13,7 @@ El repositorio está presentado principalmente como evidencia de formación en *
 | Competencia | Evidencia dentro del repositorio |
 |---|---|
 | QA funcional y caja negra | Plan, casos, criterios de aceptación y matriz de trazabilidad en [`docs/qa`](docs/qa/) |
-| Regresión | 144 pruebas backend descubiertas por Gradle y 139 pruebas frontend con Vitest |
+| Regresión | 144 pruebas backend descubiertas por Gradle y 141 pruebas frontend con Vitest |
 | APIs REST | Colección Postman, contrato OpenAPI 3.1 y automatización Karate |
 | Códigos HTTP y JSON | Escenarios positivos/negativos, Problem Details y aserciones de esquema/campos |
 | Automatización web | Pruebas de humo con Selenium WebDriver y Java 17 |
@@ -34,6 +34,27 @@ La guía de evidencias para una revisión rápida está en [`docs/qa/QA_PORTFOLI
 - Conversión MP3 mediante yt-dlp, Deno y FFmpeg.
 - Descarga automática y eliminación del artefacto después de entregarlo.
 - Métricas, logs estructurados y trazas con Prometheus, Grafana, Loki, Tempo y OpenTelemetry.
+
+## Mejoras implementadas
+
+### Worker y compatibilidad con yt-dlp / YouTube
+
+- **Actualización de `yt-dlp` a `2026.12.12`** con verificación SHA-256 para `amd64` y `arm64` en [`backend/apps/worker/Dockerfile`](backend/apps/worker/Dockerfile).
+- **Eliminación del forzado `player_client=android,web`** en [`infrastructure/yt-dlp.conf`](infrastructure/yt-dlp.conf): YouTube pasó a entregar solo *storyboards* (SABR-only) en el cliente Android, lo que provocaba fallos `Requested format is not available` (`YT_DLP_EXIT_CODE`). Ahora se delega la selección de cliente al comportamiento nativo mantenido por `yt-dlp`.
+- **Resiliencia en descargas:** configuración explícita con `--no-update`, `--retries 5`, `--fragment-retries 5`, `--extractor-retries 3` y `--retry-sleep http:exp=1:10`.
+
+### Entrega de artefactos y coordinación multi-pestaña (Frontend)
+
+- **Coordinación entre pestañas:** uso de Web Locks API y `BroadcastChannel` en [`downloadStore.ts`](frontend/src/features/downloads/stores/downloadStore.ts) para evitar que dos pestañas abiertas compitan por consumir el mismo artefacto temporal de un solo uso.
+- **Aplazamiento en pestañas ocultas:** las descargas automáticas se difieren cuando `document.visibilityState === 'hidden'` y se ejecutan al volver a mostrar la pestaña desde [`DownloadWorkspace.astro`](frontend/src/features/downloads/components/DownloadWorkspace.astro).
+- **Recuperación ante conflictos `409`:** si una entrega recibe `ARTIFACT_DELIVERY_IN_PROGRESS`, el estado se recupera automáticamente tras `3 s` en lugar de quedar bloqueado indefinidamente en `delivering`.
+- **Guardado confiable de archivos múltiples:** espaciado de `350 ms` entre descargas automáticas consecutivas y extensión del tiempo de vida del `Blob URL` a `60 s` en [`artifactManager.ts`](frontend/src/features/downloads/lib/artifactManager.ts) para que el gestor de descargas del navegador termine de leer los bytes del MP3 antes de revocarlo.
+- **Nuevas pruebas unitarias:** cobertura en [`downloadStore.test.ts`](frontend/src/features/downloads/stores/downloadStore.test.ts) para descargas diferidas en pestaña oculta y recuperación de conflictos `409` (elevando la suite frontend a **141 pruebas**).
+
+### Estabilidad de SSE y portabilidad entre sistemas operativos
+
+- **Control de flujo SSE único:** incorporación de guardia `activeStream` y aborto seguro de controladores previos en [`sseClient.ts`](frontend/src/shared/api/sseClient.ts) para prevenir conexiones duplicadas durante reconexiones.
+- **Finales de línea `LF` garantizados:** reglas en [`.gitattributes`](.gitattributes) para `gradlew`, `*.sh` y `*.conf`, evitando errores en contenedores Linux/Docker cuando los archivos se editan desde Windows.
 
 ## Arquitectura resumida
 
