@@ -12,7 +12,7 @@ RUN --mount=type=cache,target=/root/.gradle,sharing=locked \
 FROM eclipse-temurin:17-jre
 
 ARG TARGETARCH
-ARG YT_DLP_VERSION=2026.08.19
+ARG YT_DLP_VERSION=2026.12.12
 ARG DENO_VERSION=2.9.7
 
 RUN apt-get update \
@@ -20,13 +20,13 @@ RUN apt-get update \
     && case "${TARGETARCH}" in \
          amd64) \
            YT_DLP_ASSET=yt-dlp_linux; \
-           YT_DLP_SHA256=58162f9bfdc27458ea47bfcb311cf47028f17d8154a8bf7d689861d46399230a; \
+           YT_DLP_SHA256=57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a; \
            DENO_TARGET=x86_64-unknown-linux-gnu; \
            DENO_SHA256=c6527f24f4b16031d3ae4fa9f658d5f11534c8d84ce7dc8502420280919c3490 \
            ;; \
          arm64) \
            YT_DLP_ASSET=yt-dlp_linux_aarch64; \
-           YT_DLP_SHA256=b16e4dab368a816cd05d477d698a605a6ae87ccee1c8ffd38fa21d7254141fcc; \
+           YT_DLP_SHA256=13bfe554bc33a4c476a57f95484ddc3003a67d57381002ce2193005b84cbb81a; \
            DENO_TARGET=aarch64-unknown-linux-gnu; \
            DENO_SHA256=c832298b1ad4422481334855f6003e0f54145762c5a134f20a489511d2f65bbf \
            ;; \
