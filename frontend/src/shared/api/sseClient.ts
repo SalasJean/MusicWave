@@ -43,6 +43,7 @@ export class SseClient extends EventTarget {
   private lastEventId: string | null = null;
 
   private abortController: AbortController | null = null;
+  private activeStream = false;
   private retryTimeoutId: ReturnType<typeof setTimeout> | null = null;
   private retryAttempt = 0;
   private serverRetryMs: number | null = null;
@@ -89,7 +90,11 @@ export class SseClient extends EventTarget {
    * If already connecting or connected, does nothing.
    */
   connect(): void {
-    if (this.status === 'connecting' || this.status === 'connected') {
+    if (
+      this.status === 'connecting' ||
+      this.status === 'connected' ||
+      this.activeStream
+    ) {
       return;
     }
 
@@ -103,6 +108,7 @@ export class SseClient extends EventTarget {
    */
   disconnect(): void {
     this.clearRetryTimer();
+    this.activeStream = false;
     if (this.abortController) {
       this.abortController.abort();
       this.abortController = null;
@@ -118,8 +124,13 @@ export class SseClient extends EventTarget {
   }
 
   private async startStreaming(): Promise<void> {
-    this.abortController = new AbortController();
-    const signal = this.abortController.signal;
+    if (this.abortController) {
+      this.abortController.abort();
+    }
+    const controller = new AbortController();
+    this.abortController = controller;
+    const signal = controller.signal;
+    this.activeStream = true;
 
     this.setStatus(this.retryAttempt > 0 ? 'reconnecting' : 'connecting');
 
@@ -179,8 +190,14 @@ export class SseClient extends EventTarget {
       }
 
       // Stream closed cleanly by server; attempt reconnect
+      if (this.abortController === controller) {
+        this.activeStream = false;
+      }
       this.scheduleReconnect();
     } catch (err: unknown) {
+      if (this.abortController === controller) {
+        this.activeStream = false;
+      }
       if (signal.aborted) {
         // Deliberately disconnected
         return;

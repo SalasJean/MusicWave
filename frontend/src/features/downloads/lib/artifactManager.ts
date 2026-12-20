@@ -33,11 +33,24 @@ export function saveBlobToDisk(blob: Blob, filename: string): void {
   document.body.appendChild(anchor);
   anchor.click();
 
-  // Cleanup immediately
+  // Remove the temporary anchor shortly after click, but keep the in-memory
+  // Blob URL alive long enough for the browser's download manager (and any
+  // multi-file permission prompt) to finish reading the MP3 bytes.
   setTimeout(() => {
-    document.body.removeChild(anchor);
+    if (anchor.parentNode) {
+      anchor.parentNode.removeChild(anchor);
+    } else {
+      try {
+        document.body.removeChild(anchor);
+      } catch {
+        // Already detached
+      }
+    }
+  }, 1_000);
+
+  setTimeout(() => {
     URL.revokeObjectURL(url);
-  }, 100);
+  }, 60_000);
 }
 
 /**

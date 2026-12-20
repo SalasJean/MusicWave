@@ -817,4 +817,110 @@ describe('DownloadStore', () => {
     // Verify localStorage & sessionStorage do not hold audio or artifact blobs
     expect(mockStorage.setItem).not.toHaveBeenCalled();
   });
+
+  it('defers automatic download while tab is hidden and flushes when visible', async () => {
+    vi.spyOn(downloadsApi, 'getDownloads').mockResolvedValue({
+      data: {
+        items: [
+          {
+            id: 'job-hidden-1',
+            sourceUrl: 'https://youtube.com/watch?v=1',
+            status: 'COMPLETED',
+          },
+        ],
+        page: 0,
+        size: 20,
+        totalElements: 1,
+        totalPages: 1,
+      },
+      meta: { status: 200, statusText: 'OK' },
+    } as never);
+
+    await store.loadPage(0);
+
+    const retrieveMock = vi
+      .spyOn(artifactManager, 'retrieveArtifact')
+      .mockResolvedValue({
+        blob: new Blob(['audio']),
+        filename: 'song.mp3',
+        meta: { status: 200, statusText: 'OK' },
+      });
+    vi.spyOn(artifactManager, 'saveBlobToDisk').mockImplementation(() => {});
+
+    const originalDoc = globalThis.document;
+    Object.defineProperty(globalThis, 'document', {
+      value: { visibilityState: 'hidden' },
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      store.autoDownloadIfCompleted('job-hidden-1');
+      expect(retrieveMock).not.toHaveBeenCalled();
+
+      Object.defineProperty(globalThis, 'document', {
+        value: { visibilityState: 'visible' },
+        configurable: true,
+        writable: true,
+      });
+
+      store.flushPendingAutoDownloads();
+      expect(retrieveMock).toHaveBeenCalledTimes(1);
+      expect(retrieveMock).toHaveBeenCalledWith('job-hidden-1');
+    } finally {
+      Object.defineProperty(globalThis, 'document', {
+        value: originalDoc,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it('recovers from 409 ARTIFACT_DELIVERY_IN_PROGRESS instead of freezing on delivering forever', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(downloadsApi, 'getDownloads').mockResolvedValue({
+        data: {
+          items: [
+            {
+              id: 'job-409-stuck',
+              sourceUrl: 'https://youtube.com/watch?v=1',
+              status: 'COMPLETED',
+            },
+          ],
+          page: 0,
+          size: 20,
+          totalElements: 1,
+          totalPages: 1,
+        },
+        meta: { status: 200, statusText: 'OK' },
+      } as never);
+
+      await store.loadPage(0);
+
+      vi.spyOn(artifactManager, 'retrieveArtifact').mockRejectedValue(
+        new ApiProblemError({
+          type: 'about:blank',
+          title: 'Conflict',
+          status: 409,
+          detail: 'Artifact delivery lease currently active.',
+          code: 'ARTIFACT_DELIVERY_IN_PROGRESS',
+        })
+      );
+
+      await store.downloadArtifact('job-409-stuck', { isAutomatic: true });
+      expect(store.getState().artifactStatuses['job-409-stuck']).toBe(
+        'delivering'
+      );
+
+      vi.advanceTimersByTime(3_100);
+
+      const recovered = store.getState();
+      expect(recovered.artifactStatuses['job-409-stuck']).toBe('idle');
+      expect(recovered.items[0].artifactStatus).toBe('idle');
+      expect(recovered.items[0].canDownloadArtifact).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

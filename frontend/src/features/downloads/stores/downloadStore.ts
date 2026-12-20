@@ -63,8 +63,27 @@ export interface DownloadStoreState {
   artifactStatuses: Record<string, ArtifactStatus>;
 }
 
+const ARTIFACT_BROADCAST_CHANNEL = 'musicwave-artifact-delivery';
+const DELIVERING_CONFLICT_RECOVERY_MS = 3_000;
+const AUTO_SAVE_SPACING_MS = 350;
+
+interface ArtifactBroadcastMessage {
+  type: 'artifact-status';
+  jobId: string;
+  status: ArtifactStatus;
+  canDownloadArtifact: boolean;
+}
+
 export class DownloadStore extends EventTarget {
   private autoDispatchedJobs = new Set<string>();
+  private pendingAutoDownloadJobs = new Set<string>();
+  private deliveringRecoveryTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
+  private artifactChannel: BroadcastChannel | null = null;
+  private lastAutoSaveTimestamp = 0;
+  private autoSaveQueue: Promise<void> = Promise.resolve();
 
   private state: DownloadStoreState = {
     items: [],
@@ -82,6 +101,156 @@ export class DownloadStore extends EventTarget {
     sseStatus: 'disconnected',
     artifactStatuses: {},
   };
+
+  constructor() {
+    super();
+    this.initArtifactBroadcastChannel();
+  }
+
+  private initArtifactBroadcastChannel(): void {
+    if (
+      typeof window === 'undefined' ||
+      typeof BroadcastChannel === 'undefined'
+    ) {
+      return;
+    }
+    try {
+      this.artifactChannel = new BroadcastChannel(ARTIFACT_BROADCAST_CHANNEL);
+      this.artifactChannel.addEventListener(
+        'message',
+        (event: MessageEvent<ArtifactBroadcastMessage>) => {
+          const data = event.data;
+          if (!data || data.type !== 'artifact-status' || !data.jobId) {
+            return;
+          }
+          this.applyBroadcastArtifactStatus(
+            data.jobId,
+            data.status,
+            data.canDownloadArtifact
+          );
+        }
+      );
+    } catch {
+      this.artifactChannel = null;
+    }
+  }
+
+  private broadcastArtifactStatus(
+    jobId: string,
+    status: ArtifactStatus,
+    canDownloadArtifact: boolean
+  ): void {
+    if (!this.artifactChannel) {
+      return;
+    }
+    try {
+      const message: ArtifactBroadcastMessage = {
+        type: 'artifact-status',
+        jobId,
+        status,
+        canDownloadArtifact,
+      };
+      this.artifactChannel.postMessage(message);
+    } catch {
+      // Ephemeral cross-tab sync is best-effort
+    }
+  }
+
+  private applyBroadcastArtifactStatus(
+    jobId: string,
+    status: ArtifactStatus,
+    canDownloadArtifact: boolean
+  ): void {
+    this.clearDeliveringRecoveryTimer(jobId);
+
+    if (
+      status === 'delivering' ||
+      status === 'downloaded' ||
+      status === 'expired' ||
+      status === 'missing'
+    ) {
+      this.autoDispatchedJobs.add(jobId);
+      this.pendingAutoDownloadJobs.delete(jobId);
+    }
+
+    if (status === 'delivering') {
+      this.scheduleDeliveringRecovery(jobId);
+    }
+
+    const updatedStatuses = {
+      ...this.state.artifactStatuses,
+      [jobId]: status,
+    };
+    const updatedItems = this.state.items.map((item) =>
+      item.id === jobId
+        ? {
+            ...item,
+            artifactStatus: status,
+            canDownloadArtifact:
+              item.status === 'COMPLETED' && canDownloadArtifact,
+          }
+        : item
+    );
+
+    this.setState({
+      artifactStatuses: updatedStatuses,
+      items: updatedItems,
+    });
+  }
+
+  private clearDeliveringRecoveryTimer(jobId: string): void {
+    const existing = this.deliveringRecoveryTimers.get(jobId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      this.deliveringRecoveryTimers.delete(jobId);
+    }
+  }
+
+  private scheduleDeliveringRecovery(jobId: string): void {
+    this.clearDeliveringRecoveryTimer(jobId);
+    const timer = setTimeout(() => {
+      this.deliveringRecoveryTimers.delete(jobId);
+      if (this.state.artifactStatuses[jobId] !== 'delivering') {
+        return;
+      }
+      const recoveredStatuses = {
+        ...this.state.artifactStatuses,
+        [jobId]: 'idle' as ArtifactStatus,
+      };
+      const recoveredItems = this.state.items.map((item) =>
+        item.id === jobId
+          ? {
+              ...item,
+              artifactStatus: 'idle' as ArtifactStatus,
+              canDownloadArtifact: item.status === 'COMPLETED',
+            }
+          : item
+      );
+      this.setState({
+        artifactStatuses: recoveredStatuses,
+        items: recoveredItems,
+      });
+    }, DELIVERING_CONFLICT_RECOVERY_MS);
+    this.deliveringRecoveryTimers.set(jobId, timer);
+  }
+
+  private saveBlobWithSpacing(blob: Blob, filename: string): Promise<void> {
+    const run = async () => {
+      const now = Date.now();
+      const elapsed = now - this.lastAutoSaveTimestamp;
+      if (this.lastAutoSaveTimestamp > 0 && elapsed < AUTO_SAVE_SPACING_MS) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, AUTO_SAVE_SPACING_MS - elapsed)
+        );
+      }
+      this.lastAutoSaveTimestamp = Date.now();
+      saveBlobToDisk(blob, filename);
+    };
+
+    const next = this.autoSaveQueue.then(run, run);
+    this.autoSaveQueue = next.catch(() => {});
+    return next;
+  }
 
   getState(): DownloadStoreState {
     return { ...this.state };
@@ -109,14 +278,16 @@ export class DownloadStore extends EventTarget {
   }
 
   /**
-   * Applies real-time lifecycle changes received via SSE stream.
-   * Updates state item in-place without tearing down un-related items.
-   */
-  /**
    * Resets the auto-dispatched tracking set (useful for test isolation).
    */
   resetAutoDispatchedJobs(): void {
     this.autoDispatchedJobs.clear();
+    this.pendingAutoDownloadJobs.clear();
+    for (const timer of this.deliveringRecoveryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.deliveringRecoveryTimers.clear();
+    this.lastAutoSaveTimestamp = 0;
   }
 
   /**
@@ -124,8 +295,64 @@ export class DownloadStore extends EventTarget {
    * - One-shot ephemeral delivery.
    * - Never stores blob in localStorage, sessionStorage, IndexedDB, Cache API or Service Workers.
    * - Respects 200, 409 and 410 response codes.
+   * - Coordinates across open browser tabs via Web Locks + BroadcastChannel so two tabs
+   *   never race for the same one-shot artifact.
    */
   async downloadArtifact(
+    id: string,
+    options?: { isAutomatic?: boolean }
+  ): Promise<void> {
+    const isBrowserLockAvailable =
+      options?.isAutomatic &&
+      typeof window !== 'undefined' &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.locks?.request === 'function';
+
+    if (isBrowserLockAvailable) {
+      await navigator.locks.request(
+        `musicwave-artifact-${id}`,
+        { ifAvailable: true },
+        async (lock) => {
+          if (!lock) {
+            // Another open tab already holds the exclusive lock for this artifact.
+            const status = this.state.artifactStatuses[id];
+            if (
+              status !== 'downloaded' &&
+              status !== 'expired' &&
+              status !== 'missing' &&
+              status !== 'delivering'
+            ) {
+              const newStatuses = {
+                ...this.state.artifactStatuses,
+                [id]: 'delivering' as ArtifactStatus,
+              };
+              const deliveringItems = this.state.items.map((item) =>
+                item.id === id
+                  ? {
+                      ...item,
+                      artifactStatus: 'delivering' as ArtifactStatus,
+                      canDownloadArtifact: false,
+                    }
+                  : item
+              );
+              this.setState({
+                artifactStatuses: newStatuses,
+                items: deliveringItems,
+              });
+              this.scheduleDeliveringRecovery(id);
+            }
+            return;
+          }
+          await this.performArtifactDownload(id, options);
+        }
+      );
+      return;
+    }
+
+    await this.performArtifactDownload(id, options);
+  }
+
+  private async performArtifactDownload(
     id: string,
     options?: { isAutomatic?: boolean }
   ): Promise<void> {
@@ -138,6 +365,9 @@ export class DownloadStore extends EventTarget {
     ) {
       return;
     }
+
+    this.clearDeliveringRecoveryTimer(id);
+    this.pendingAutoDownloadJobs.delete(id);
 
     // Set artifact delivering status
     const newStatuses = {
@@ -154,10 +384,15 @@ export class DownloadStore extends EventTarget {
         : item
     );
     this.setState({ artifactStatuses: newStatuses, items: deliveringItems });
+    this.broadcastArtifactStatus(id, 'delivering', false);
 
     try {
       const result = await retrieveArtifact(id);
-      saveBlobToDisk(result.blob, result.filename);
+      if (options?.isAutomatic && typeof window !== 'undefined') {
+        await this.saveBlobWithSpacing(result.blob, result.filename);
+      } else {
+        saveBlobToDisk(result.blob, result.filename);
+      }
 
       const downloadedStatuses = {
         ...this.state.artifactStatuses,
@@ -181,6 +416,7 @@ export class DownloadStore extends EventTarget {
           message: `Archivo "${result.filename}" descargado con éxito.`,
         },
       });
+      this.broadcastArtifactStatus(id, 'downloaded', false);
     } catch (err: unknown) {
       const errorResult = handleArtifactError(err);
       const erroredStatuses = {
@@ -206,6 +442,18 @@ export class DownloadStore extends EventTarget {
         },
       });
 
+      if (errorResult.status === 'delivering') {
+        // Recover automatically if another client/tab holds the delivery lease
+        // so the card can never freeze permanently on "Descargando MP3...".
+        this.scheduleDeliveringRecovery(id);
+      } else if (
+        errorResult.status === 'downloaded' ||
+        errorResult.status === 'expired' ||
+        errorResult.status === 'missing'
+      ) {
+        this.broadcastArtifactStatus(id, errorResult.status, false);
+      }
+
       if (!options?.isAutomatic) {
         throw err;
       }
@@ -214,6 +462,9 @@ export class DownloadStore extends EventTarget {
 
   /**
    * Dispatches automatic download once per completed job.
+   * Defers automatic downloads while the tab is hidden so a background tab
+   * never steals and drops a one-shot artifact while another tab is active
+   * or while the browser throttles background downloads.
    */
   autoDownloadIfCompleted(jobId: string): void {
     if (this.autoDispatchedJobs.has(jobId)) {
@@ -223,15 +474,45 @@ export class DownloadStore extends EventTarget {
     if (
       currentStatus === 'downloaded' ||
       currentStatus === 'expired' ||
-      currentStatus === 'missing'
+      currentStatus === 'missing' ||
+      currentStatus === 'delivering'
     ) {
       return;
     }
 
+    if (
+      typeof document !== 'undefined' &&
+      document.visibilityState === 'hidden'
+    ) {
+      this.pendingAutoDownloadJobs.add(jobId);
+      return;
+    }
+
     this.autoDispatchedJobs.add(jobId);
+    this.pendingAutoDownloadJobs.delete(jobId);
     this.downloadArtifact(jobId, { isAutomatic: true }).catch(() => {
       // Handled via store state
     });
+  }
+
+  /**
+   * Flushes any automatic downloads that were deferred while this tab was hidden.
+   */
+  flushPendingAutoDownloads(): void {
+    if (
+      typeof document !== 'undefined' &&
+      document.visibilityState === 'hidden'
+    ) {
+      return;
+    }
+    if (this.pendingAutoDownloadJobs.size === 0) {
+      return;
+    }
+    const pendingIds = Array.from(this.pendingAutoDownloadJobs);
+    this.pendingAutoDownloadJobs.clear();
+    for (const jobId of pendingIds) {
+      this.autoDownloadIfCompleted(jobId);
+    }
   }
 
   /**

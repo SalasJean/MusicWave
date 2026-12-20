@@ -120,6 +120,7 @@ import DownloadList from './DownloadList.astro';
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && navigator.onLine) {
       downloadStore.loadPage();
+      downloadStore.flushPendingAutoDownloads();
       if (
         sseClient.getStatus() !== 'connected' &&
         sseClient.getStatus() !== 'connecting'
